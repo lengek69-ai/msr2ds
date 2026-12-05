@@ -44,6 +44,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdint.h>
 #include <string.h>
 #include <pthread.h>
 extern int g_input_none;
@@ -61,7 +62,7 @@ static VkDevice dev;
 static VkQueue queue;
 static uint32_t qfam;
 static VkSwapchainKHR swap;
-static VkImage sc_images[MAX_IMAGES];
+static VkImage *sc_images;
 static uint32_t sc_count;
 static VkExtent2D sc_extent;
 static VkFormat sc_format;
@@ -87,7 +88,7 @@ static PFN_vkExportMetalObjectsEXT export_metal;
 int g_vk_attachment_none;   /* pica_vk.c: VK_ATTACHMENT_LOAD_OP_NONE and STORE_OP_NONE can be used (VK_KHR/EXT_load_store_op_none) */
 int g_vk_driver_id;         /* pica_vk.c: the device's VkDriverId (0: not known) */
 uint32_t g_vk_driver_version;   /* pica_vk.c: the device's driverVersion (Mesa's: VK_MAKE_VERSION of its release) */
-static VkImageView sc_views[MAX_IMAGES];
+static VkImageView *sc_views;
 static VkDeviceMemory stage_mem;
 static VkBuffer stage;
 static uint8_t *stage_ptr;
@@ -95,7 +96,8 @@ static VkDeviceSize stage_size;
 static int sc_bgra;
 static VkCommandPool pool;
 static VkCommandBuffer cmdbuf;
-static VkSemaphore sem_acquire, sem_done[MAX_IMAGES];   /* one per swapchain image: reused only after that image is re-acquired */
+static VkSemaphore sem_acquire;
+static VkSemaphore *sem_done;   /* one per swapchain image: reused only after that image is re-acquired */
 static VkFence fence;
 static uint8_t top_px[TOP_W * SCR_H * 4], bot_px[BOT_W * SCR_H * 4];
 /* The queue is shared with the PICA renderer (pica_vk.c), one thread at a time (queue_lock). Some drivers block in
@@ -633,6 +635,75 @@ static int surface_lost(const char *where) {
     return 0;
 }
 
+/* Get every image in a swapchain. Some drivers may return VK_INCOMPLETE when the count
+ * queried before retrieval changes, so re-query and retry rather than treating it as fatal. */
+static int get_swapchain_images(VkSwapchainKHR chain, VkImage **out, uint32_t *out_count) {
+    uint32_t count = 0;
+    VkResult r = vkGetSwapchainImagesKHR(dev, chain, &count, NULL);
+    if (r != VK_SUCCESS || !count) {
+        fprintf(stderr, "video: vkGetSwapchainImagesKHR(count) failed (%d), count %u\n", (int)r, count);
+        snprintf(init_error, sizeof init_error, "vkGetSwapchainImagesKHR(count) failed (%d)", (int)r);
+        return -1;
+    }
+    VkImage *images = NULL;
+    for (unsigned attempt = 0; attempt < 4; attempt++) {
+        if ((uint64_t)count > SIZE_MAX / sizeof *images) {
+            snprintf(init_error, sizeof init_error, "swapchain image count is too large (%u)", count);
+            free(images);
+            return -1;
+        }
+        VkImage *next = realloc(images, (size_t)count * sizeof *images);
+        if (!next) {
+            snprintf(init_error, sizeof init_error, "could not allocate %u swapchain images", count);
+            free(images);
+            return -1;
+        }
+        images = next;
+        uint32_t capacity = count;
+        r = vkGetSwapchainImagesKHR(dev, chain, &capacity, images);
+        if (r == VK_SUCCESS && capacity) {
+            *out = images;
+            *out_count = capacity;
+            fprintf(stderr, "video: swapchain image enumeration: %u images\n", capacity);
+            return 0;
+        }
+        if (r != VK_INCOMPLETE) {
+            fprintf(stderr, "video: vkGetSwapchainImagesKHR(images) failed (%d), capacity %u\n", (int)r, capacity);
+            snprintf(init_error, sizeof init_error, "vkGetSwapchainImagesKHR(images) failed (%d)", (int)r);
+            break;
+        }
+        uint32_t refreshed = 0;
+        VkResult qr = vkGetSwapchainImagesKHR(dev, chain, &refreshed, NULL);
+        if (qr != VK_SUCCESS || !refreshed || refreshed <= count) {
+            if (count > UINT32_MAX / 2) {
+                snprintf(init_error, sizeof init_error, "swapchain image count did not stabilize after VK_INCOMPLETE");
+                break;
+            }
+            refreshed = count * 2;
+            fprintf(stderr, "video: VK_INCOMPLETE with %u image slots; retrying with %u\n", count, refreshed);
+        } else {
+            fprintf(stderr, "video: VK_INCOMPLETE; image count is now %u, retrying\n", refreshed);
+        }
+        count = refreshed;
+    }
+    free(images);
+    if (!init_error[0]) snprintf(init_error, sizeof init_error, "swapchain image enumeration did not complete");
+    return -1;
+}
+
+/* The image views and per-image semaphores belong to the current swapchain. */
+static void destroy_swapchain_arrays(void) {
+    if (dev) for (uint32_t i = 0; i < sc_count; i++) {
+        if (sc_views && sc_views[i]) {
+            if (g_vk_rp) vk_rp_forget(sc_views[i]);
+            vkDestroyImageView(dev, sc_views[i], NULL);
+        }
+        if (sem_done && sem_done[i]) vkDestroySemaphore(dev, sem_done[i], NULL);
+    }
+    free(sc_images); free(sc_views); free(sem_done);
+    sc_images = NULL; sc_views = NULL; sem_done = NULL; sc_count = 0;
+}
+
 static int create_swapchain(void) {
     VkSurfaceCapabilitiesKHR caps;
     const VkResult cr = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(phys, surf, &caps);
@@ -700,8 +771,41 @@ static int create_swapchain(void) {
         swap = old;   /* (retired: the next acquire fails and asks for another) */
         return -1;
     }
+    VkImage *new_images = NULL;
+    uint32_t new_count = 0;
+    if (get_swapchain_images(swap, &new_images, &new_count)) {
+        destroy_swapchain_arrays();
+        if (old) vkDestroySwapchainKHR(dev, old, NULL);
+        return -1;
+    }
+    VkImageView *new_views = calloc(new_count, sizeof *new_views);
+    VkSemaphore *new_done = calloc(new_count, sizeof *new_done);
+    if (!new_views || !new_done) {
+        fprintf(stderr, "video: could not allocate resources for %u swapchain images\n", new_count);
+        snprintf(init_error, sizeof init_error, "could not allocate resources for %u swapchain images", new_count);
+        free(new_images); free(new_views); free(new_done);
+        destroy_swapchain_arrays();
+        if (old) vkDestroySwapchainKHR(dev, old, NULL);
+        return -1;
+    }
+    VkSemaphoreCreateInfo image_si = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
+    for (uint32_t i = 0; i < new_count; i++) {
+        VkResult image_sr = vkCreateSemaphore(dev, &image_si, NULL, &new_done[i]);
+        if (image_sr != VK_SUCCESS) {
+            fprintf(stderr, "video: vkCreateSemaphore for swapchain image %u failed (%d)\n", i, (int)image_sr);
+            snprintf(init_error, sizeof init_error, "vkCreateSemaphore for swapchain image %u failed (%d)", i, (int)image_sr);
+            for (uint32_t j = 0; j < i; j++) vkDestroySemaphore(dev, new_done[j], NULL);
+            free(new_images); free(new_views); free(new_done);
+            destroy_swapchain_arrays();
+            if (old) vkDestroySwapchainKHR(dev, old, NULL);
+            return -1;
+        }
+    }
+    /* Recreate paths wait for the device to become idle before entering here. Destroy
+       the old image views before their swapchain, then replace all per-image resources. */
+    destroy_swapchain_arrays();
     if (old) vkDestroySwapchainKHR(dev, old, NULL);
-    sc_count = MAX_IMAGES; VK(vkGetSwapchainImagesKHR(dev, swap, &sc_count, sc_images));
+    sc_images = new_images; sc_views = new_views; sem_done = new_done; sc_count = new_count;
     {   /* what the presentation waits on (main.c's "presenting waits" line) */
         static const char *pm[4] = { "immediate", "mailbox", "FIFO", "FIFO relaxed" };
         char hdr[96] = ", SDR";   /* the picture as it is sent: HDR in use, and at what brightness (the settings, else the display's) */
@@ -715,7 +819,6 @@ static int create_swapchain(void) {
                 (unsigned)ci.presentMode < 4 ? pm[ci.presentMode] : "other", hdr);
     }
     sc_bgra = sc_format == VK_FORMAT_B8G8R8A8_UNORM || sc_format == VK_FORMAT_B8G8R8A8_SRGB;
-    for (int i = 0; i < MAX_IMAGES; i++) if (sc_views[i]) { if (g_vk_rp) vk_rp_forget(sc_views[i]); vkDestroyImageView(dev, sc_views[i], NULL); sc_views[i] = VK_NULL_HANDLE; }
     if (gpu_ok) {   /* the window-sized image the presenter draws into (stereo: one per eye, each eye_w wide) */
         img_free(&target); img_free(&target_r); img_free(&ui_layer);
         stereo_mode = stereo_wanted();
@@ -1232,7 +1335,7 @@ static int vk_open(int win_w, int win_h, int probe) {
     VkCommandBufferAllocateInfo cai = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1 };
     VK(vkAllocateCommandBuffers(dev, &cai, &cmdbuf));
     VkSemaphoreCreateInfo si = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
-    VK(vkCreateSemaphore(dev, &si, NULL, &sem_acquire)); for (int i = 0; i < MAX_IMAGES; i++) VK(vkCreateSemaphore(dev, &si, NULL, &sem_done[i]));
+    VK(vkCreateSemaphore(dev, &si, NULL, &sem_acquire));
     VkFenceCreateInfo fi = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, .flags = VK_FENCE_CREATE_SIGNALED_BIT };
     VK(vkCreateFence(dev, &fi, NULL, &fence));
     if (gpu_ok) {   /* the settings overlay draws into the presentation's target (its font goes up on the shared queue) */
@@ -1256,7 +1359,12 @@ static int vk_open_(int win_w, int win_h, int probe) {
 /* what vk_open opened, so that OpenGL can have the window. Past the device (rare: a failure making the swapchain or the
    presenter), the device and the instance are left as they are, unused. */
 static void vk_close(void) {
-    if (dev) { vk_wait_device(dev); if (swap) vkDestroySwapchainKHR(dev, swap, NULL); }
+    if (dev) {
+        vk_wait_device(dev);
+        destroy_swapchain_arrays();
+        if (sem_acquire) { vkDestroySemaphore(dev, sem_acquire, NULL); sem_acquire = VK_NULL_HANDLE; }
+        if (swap) vkDestroySwapchainKHR(dev, swap, NULL);
+    }
     if (surf) vkDestroySurfaceKHR(inst, surf, NULL);
     if (inst && !dev) vkDestroyInstance(inst, NULL);
     if (win) SDL_DestroyWindow(win);
